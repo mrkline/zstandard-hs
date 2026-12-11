@@ -1,0 +1,78 @@
+cabal-version:      3.0
+name:               zstandard
+synopsis:           Zstandard compression, with bindings to the system libzstd
+description:
+    Bindings for Zstandard 1.5.4 or later.
+
+    * Continuation-passing style streaming APIs support flushes and multiple frames.
+    * FFI calls are not laundered through @unsafePerformIO@.
+    * Slow FFI calls (compression, decompression, dictionary training, etc.) use "safe"
+      to avoid blocking RTS threads and GC.
+    * Only errors caused by invalid input are returned.
+      IO errors from resource exhaustion or misuse are thrown as `IOError`.
+    * Checksums are enabled by default, as in the @zstd@ CLI.
+version:            0.1
+license:            Zlib
+license-file:       LICENSE.txt
+author:             Matt Kline
+maintainer:         matt@bitbashing.io
+category:           Codec, Compression
+build-type:         Simple
+extra-source-files: cbits/hs_zstandard.h
+tested-with:        GHC == 9.10.3, GHC == 9.12.4, GHC == 9.14.2
+
+common shared
+    ghc-options:
+        -Weverything
+        -Wno-all-missed-specialisations
+        -Wno-implicit-prelude
+        -Wno-missed-specialisations
+        -Wno-missing-export-lists
+        -Wno-missing-import-lists
+        -Wno-missing-kind-signatures
+        -Wno-missing-local-signatures
+        -Wno-missing-role-annotations
+        -Wno-missing-safe-haskell-mode
+        -Wno-safe
+        -Wno-type-defaults
+        -Wno-unsafe
+        -Wno-x-partial
+        -fno-ignore-asserts
+    default-language: GHC2024
+    default-extensions: MultiWayIf
+
+library
+    import: shared
+    exposed-modules:
+        Codec.Compression.Zstandard
+        Codec.Compression.Zstandard.FFI
+        Codec.Compression.Zstandard.Streaming
+        Codec.Compression.Zstandard.Streaming.ByteString
+        Codec.Compression.Zstandard.Streaming.Simple
+    other-modules:
+        Codec.Compression.Zstandard.Internal.Context
+        Codec.Compression.Zstandard.Internal.Dictionary
+        Codec.Compression.Zstandard.Internal.Error
+    hs-source-dirs: src
+    build-depends:
+        base >= 4.20 && < 4.23,
+        bytestring >= 0.12 && < 0.13
+    pkgconfig-depends: libzstd >= 1.5.4
+    include-dirs: cbits
+    c-sources: cbits/bounds.c
+    install-includes: hs_zstandard.h
+
+test-suite zstandard-test
+    import: shared
+    type: exitcode-stdio-1.0
+    hs-source-dirs: test
+    main-is: Main.hs
+    ghc-options: -threaded -rtsopts "-with-rtsopts=-N"
+    build-depends:
+        base,
+        bytestring,
+        zstandard,
+        QuickCheck >= 2.14 && < 2.17,
+        tasty >= 1.4 && < 1.6,
+        tasty-hunit >= 0.10 && < 0.11,
+        tasty-quickcheck >= 0.10 && < 0.12
