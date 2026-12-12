@@ -1,53 +1,52 @@
 -- | Streaming compression and decompression over 'ByteString's, in a continuation-passing style.
 -- Makes some simplifying assumptions over 'Codec.Compression.Zstandard.Streaming.ByteString':
 --
--- * Contexts will not be reused between streams, and so 'compressStream' and 'decompressStream'
---   create one and hold it internally.
---
 -- * Compress streams do not need to flush or write multiple frames.
 --
 -- * Decompress streams do not need to read multiple frames.
 --
 -- > compressHandle :: Handle -> Handle -> IO ()
 -- > compressHandle inH outH = do
--- >     size <- compressInputSize
 -- >     let go (CompressConsume k) = do
--- >             chunk <- B.hGetSome inH size
+-- >             chunk <- B.hGetSome inH compressInputSize
 -- >             k (if B.null chunk then Nothing else Just chunk) >>= go
 -- >         go (CompressProduce out k) = B.hPut outH out >> k >>= go
 -- >         go CompressDone = pure ()
--- >     compressStream defaultCompressParams >>= go
+-- >     withCompressStream' go
 --
--- Streams close their contexts when they end, or when a step throws.
+-- Contexts can be reused after a frame is completely read (with 'decompressStream')
+-- or written (with 'compressStream') to save on setup and teardown.
+--
+-- For one-shot use, prefer the @with*@ brackets.
 module Codec.Compression.Zstandard.Streaming.Simple
-    ( -- * Settings
-      CompressParams (..)
-    , CompressLevelFrom (..)
-    , defaultCompressParams
-    , DecompressParams (..)
-    , defaultDecompressParams
-    , CompressDictionary
-    , DecompressDictionary
-      -- * Compression
-    , CompressStep (..)
+    ( -- * Compression
+      CompressStep (..)
     , compressStream
-    , compressStream'
+    , withCompressStream
+    , withCompressStream'
+      -- ** Convenience functions for whole input buffers
+    , CompressAllStep (..)
+    , compressAll
+    , withCompressAll
+    , withCompressAll'
       -- * Decompression
     , DecompressStep (..)
     , decompressStream
-    , decompressStream'
+    , withDecompressStream
+    , withDecompressStream'
     , DecompressError (..)
-      -- * Recommended input sizes
-    , compressInputSize
-    , decompressInputSize
+      -- ** Convenience functions for whole input buffers
+    , DecompressAllStep (..)
+    , decompressAll
+    , withDecompressAll
+    , withDecompressAll'
     ) where
 
-import Control.Exception (onException)
+import Control.Monad ((>=>))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 
-import Codec.Compression.Zstandard.Internal.Context
-import Codec.Compression.Zstandard.Internal.Dictionary
+import Codec.Compression.Zstandard.Internal.Context hiding (DecompressFailed)
 import Codec.Compression.Zstandard.Internal.Error
 import Codec.Compression.Zstandard.Streaming.ByteString (DecompressStep (..))
 import Codec.Compression.Zstandard.Streaming.ByteString qualified as SB
@@ -57,47 +56,94 @@ data CompressStep
     = CompressConsume (Maybe ByteString -> IO CompressStep)
       -- ^ Provide new input (or 'Nothing' to end the input), returning the next step.
     | CompressProduce !ByteString (IO CompressStep)
-      -- ^ Consume output from the previous call (never empty) and get the next step.
+      -- ^ Consume output from the previous call and get the next step.
     | CompressDone
       -- ^ The frame is complete.
 
--- | Starts a compression stream with a new context. The first step is 'CompressConsume'.
-compressStream :: CompressParams -> IO CompressStep
-compressStream params = do
-    ctx <- newCompressContext params
-    let guarded :: IO a -> IO a
-        guarded act = act `onException` closeCompressContext ctx
-        -- ended: the stream got 'Nothing', and gave 'EndFrame' to zstd.
-        next ended = \case
-            SB.CompressProduce out k -> pure (CompressProduce out (guarded k >>= next ended))
+-- | Start a compression stream.
+compressStream :: CompressContext -> IO CompressStep
+compressStream ctx = do
+    let next !ended = \case
+            SB.CompressProduce out k -> pure (CompressProduce out (k >>= next ended))
             SB.CompressConsume k
-                | ended -> do
-                    closeCompressContext ctx
-                    pure CompressDone
+                | ended -> pure CompressDone
                 | otherwise -> pure $ CompressConsume $ \case
-                    Nothing -> guarded (k EndFrame B.empty) >>= next True
-                    Just input -> guarded (k Continue input) >>= next False
-    step0 <- guarded $ SB.compressStream ctx
+                    Nothing -> k EndFrame B.empty >>= next True
+                    Just input -> k Continue input >>= next False
+    step0 <- SB.compressStream ctx
     next False step0
 
--- | 'compressStream' with 'defaultCompressParams'.
-compressStream' :: IO CompressStep
-compressStream' = compressStream defaultCompressParams
+withCompressStream :: CompressParams -> (CompressStep -> IO a) -> IO a
+withCompressStream p f = withCompressContext p (compressStream >=> f)
 
--- | Starts a decompression stream with a new context. The stream ends after one frame
--- with 'DecompressDone' and the remaining input.
-decompressStream :: DecompressParams -> IO DecompressStep
-decompressStream params = do
-    ctx <- newDecompressContext params
-    let close = closeDecompressContext ctx
-        guarded act = wrap =<< (act `onException` close)
-        wrap = \case
-            DecompressConsume k -> pure (DecompressConsume (guarded . k))
-            DecompressProduce out k -> pure (DecompressProduce out (guarded k))
-            DecompressDone rest -> close >> pure (DecompressDone rest)
-            DecompressFail e -> close >> pure (DecompressFail e)
-    wrap =<< (SB.decompressFrame ctx `onException` close)
+-- | 'withCompressStream' with 'defaultCompressParams'.
+withCompressStream' :: (CompressStep -> IO a) -> IO a
+withCompressStream' = withCompressStream defaultCompressParams
 
--- | 'decompressStream' with 'defaultDecompressParams'.
-decompressStream' :: IO DecompressStep
-decompressStream' = decompressStream defaultDecompressParams
+-- | An output buffer and the next step, or 'Nothing' when done.
+newtype CompressAllStep = CompressAllStep { unStep :: Maybe (ByteString, IO CompressAllStep) }
+
+-- | Streams output from a single input buffer.
+--
+-- Useful in cases where we still want output chunk-at-a-time,
+-- but know all of our input up front (e.g. a memory-mapped file).
+--
+-- Records the size of the input in the zstd header with 'pledgeFrameSize'.
+compressAll :: CompressContext -> ByteString -> IO CompressAllStep
+compressAll ctx ibuf = do
+    pledgeFrameSize ctx . fromIntegral $ B.length ibuf
+    step1 <- compressStream ctx >>= \case
+        CompressConsume f -> f $ Just ibuf
+        _ -> error "unreachable: first compression step is not CompressConsume"
+    let drain :: CompressStep -> IO CompressAllStep
+        drain = \case
+            CompressConsume f -> f Nothing >>= drain
+            CompressProduce obuf next -> pure . CompressAllStep $ Just (obuf, next >>= drain)
+            CompressDone -> pure $ CompressAllStep Nothing
+    drain step1
+
+withCompressAll :: CompressParams -> ByteString -> (CompressAllStep -> IO a) -> IO a
+withCompressAll p ibuf f = withCompressContext p (\c -> compressAll c ibuf >>= f)
+
+-- | 'withCompressAll' with 'defaultCompressParams'
+withCompressAll' :: ByteString -> (CompressAllStep -> IO a) -> IO a
+withCompressAll' = withCompressAll defaultCompressParams
+
+-- | Starts a decompression stream.
+decompressStream :: DecompressContext -> IO DecompressStep
+decompressStream = SB.decompressFrame
+
+withDecompressStream :: DecompressParams -> (DecompressStep -> IO a) -> IO a
+withDecompressStream p f = withDecompressContext p (decompressStream >=> f)
+
+-- | 'withDecompressStream' with 'defaultDecompressParams'.
+withDecompressStream' :: (DecompressStep -> IO a) -> IO a
+withDecompressStream' = withDecompressStream defaultDecompressParams
+
+data DecompressAllStep
+    = Decompressed !ByteString (IO DecompressAllStep)
+      -- ^ The next decompressed buffer and the next step
+    | DecompressAllDone !ByteString
+      -- ^ Leftover bytes after the zstd frame
+    | DecompressAllFailed DecompressError
+      -- ^ The input is invalid and the frame has been dropped.
+
+decompressAll :: DecompressContext -> ByteString -> IO DecompressAllStep
+decompressAll ctx ibuf = do
+    step1 <- decompressStream ctx >>= \case
+        DecompressConsume f -> f $ Just ibuf
+        _ -> error "unreachable: first decompressionStep is not DecompressConsume"
+    let drain :: DecompressStep -> IO DecompressAllStep
+        drain = \case
+            DecompressConsume f -> f Nothing >>= drain
+            DecompressProduce obuf next -> pure $ Decompressed obuf (next >>= drain)
+            DecompressDone l -> pure $ DecompressAllDone l
+            DecompressFailed e -> pure $ DecompressAllFailed e
+    drain step1
+
+withDecompressAll :: DecompressParams -> ByteString -> (DecompressAllStep -> IO a) -> IO a
+withDecompressAll p ibuf f = withDecompressContext p (\c -> decompressAll c ibuf >>= f)
+
+-- | 'withDecompressAll' with 'defaultDecompressParams'
+withDecompressAll' :: ByteString -> (DecompressAllStep -> IO a) -> IO a
+withDecompressAll' = withDecompressAll defaultDecompressParams

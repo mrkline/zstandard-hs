@@ -84,8 +84,8 @@ ioErrorTypeOf = \case
     ZSTD_error_init_missing -> IllegalOperation
     _ -> OtherError
 
-isZstdError :: CSize -> IO Bool
-isZstdError r = (/= 0) <$> isError r
+isZstdError :: CSize -> Bool
+isZstdError r = isError r /= 0
 
 ioErrorOf :: IOErrorType -> String -> String -> IOError
 ioErrorOf t loc desc = IOError
@@ -99,17 +99,14 @@ ioErrorOf t loc desc = IOError
 
 zstdIOError :: String -> CSize -> IO IOError
 zstdIOError loc r = do
-    code <- getErrorCode r
-    name <- peekCString . unConstPtr =<< getErrorName r
-    pure (ioErrorOf (ioErrorTypeOf code) loc name)
+    name <- peekCString (unConstPtr (getErrorName r))
+    pure (ioErrorOf (ioErrorTypeOf (getErrorCode r)) loc name)
 
 throwZstd :: String -> CSize -> IO a
 throwZstd loc r = ioError =<< zstdIOError loc r
 
 checkZstd :: String -> CSize -> IO CSize
-checkZstd loc r = do
-    e <- isZstdError r
-    if e then throwZstd loc r else pure r
+checkZstd loc r = if isZstdError r then throwZstd loc r else pure r
 
 throwInvalid :: String -> String -> IO a
 throwInvalid loc = ioError . ioErrorOf InvalidArgument loc

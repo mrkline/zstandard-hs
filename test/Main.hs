@@ -10,8 +10,9 @@ import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.ByteString.Char8 qualified as BC
 import Data.ByteString.Unsafe qualified as BU
+import Data.Bifunctor (first)
 import Data.Char (digitToInt)
-import Data.Maybe (fromJust, isJust)
+import Data.Maybe (fromJust, fromMaybe, isNothing)
 import Data.Word (Word32, Word64, Word8)
 import Foreign.Marshal.Alloc (allocaBytes)
 import Foreign.Ptr (Ptr, castPtr, nullPtr, plusPtr)
@@ -24,7 +25,8 @@ import Test.Tasty.HUnit (Assertion, assertBool, assertFailure, testCase, (@?=))
 import Test.Tasty.QuickCheck (Arbitrary (..), Gen, NonNegative (..), choose, forAll, frequency, listOf, listOf1, resize, testProperty, vector)
 
 import Codec.Compression.Zstandard
-import Codec.Compression.Zstandard.Streaming
+import Codec.Compression.Zstandard.Streaming hiding (DecompressFailed)
+import Codec.Compression.Zstandard.Streaming qualified as Streaming
 import Codec.Compression.Zstandard.Streaming.ByteString
 import Codec.Compression.Zstandard.Streaming.Simple qualified as S
 
@@ -126,15 +128,15 @@ bigClaimFrame = hex "28b52ffdc058000000000000008009000078"
 -- | Compresses chunks with the pointer layer, into an output space of the given size.
 ptrCompress :: CompressContext -> Maybe Int -> [ByteString] -> IO ByteString
 ptrCompress ctx size chunks = do
-    outSize <- maybe compressOutputSize pure size
+    let outSize = fromMaybe compressOutputSize size
     allocaBytes outSize $ \out -> do
         let feed dir input = BU.unsafeUseAsCStringLen input $ \(p, n) -> go dir (castPtr p) n
             go :: Directive -> Ptr Word8 -> Int -> IO [ByteString]
             go dir p n = do
                 r <- compressBuf ctx dir p n out outSize
                 case r of
-                    CompressReady _ w -> (: []) <$> B.packCStringLen (castPtr out, w)
-                    CompressMore used w -> do
+                    CompressedAll _ w -> (: []) <$> B.packCStringLen (castPtr out, w)
+                    CompressedSome used w -> do
                         o <- B.packCStringLen (castPtr out, w)
                         (o :) <$> go dir (p `plusPtr` used) (n - used)
         outs <- mapM (feed Continue) chunks
@@ -144,7 +146,7 @@ ptrCompress ctx size chunks = do
 -- | Decompresses all frames in chunks with the pointer layer, into an output space of the given size.
 ptrDecompress :: DecompressContext -> Maybe Int -> [ByteString] -> IO (Either DecompressError ByteString)
 ptrDecompress ctx size chunks = do
-    outSize <- maybe decompressOutputSize pure size
+    let outSize = fromMaybe decompressOutputSize size
     allocaBytes outSize $ \out -> do
         let go True [] = do
                 resetDecompressContext ctx
@@ -155,7 +157,7 @@ ptrDecompress ctx size chunks = do
             step inFrame p n cs = do
                 r <- decompressBuf ctx p n out outSize
                 case r of
-                    DecompressFailed e -> pure (Left e)
+                    Streaming.DecompressFailed e -> pure (Left e)
                     DecompressFrameDone used w
                         | used == n -> emit w (go False cs)
                         | otherwise -> emit w (step False (p `plusPtr` used) (n - used) cs)
@@ -179,22 +181,21 @@ feedSteps (CompressConsume _) [] = pure []
 feedSteps (CompressConsume k) ((d, c) : xs) = k d c >>= \s -> feedSteps s xs
 
 -- | Compresses chunks into one frame with the 'ByteString' layer.
-bsCompress :: CompressContext -> [ByteString] -> IO ByteString
-bsCompress ctx chunks = do
-    s <- compressStream ctx
+bsCompress :: CompressParams -> [ByteString] -> IO ByteString
+bsCompress params chunks = withCompressStream params $ \s ->
     B.concat <$> feedSteps s ([(Continue, c) | c <- chunks] <> [(EndFrame, B.empty)])
 
 -- | Runs decompression steps on chunks. Gives the output and the input after the stream.
 drainSteps :: DecompressStep -> [ByteString] -> IO (Either DecompressError (ByteString, ByteString))
-drainSteps step0 = fmap (fmap (\(os, rest) -> (B.concat os, rest))) . go step0
+drainSteps step0 = fmap (fmap (first B.concat)) . go step0
     where
         go (DecompressConsume k) [] = k Nothing >>= \s -> go s []
         go (DecompressConsume k) (c : cs) = k (Just c) >>= \s -> go s cs
         go (DecompressProduce o k) cs = do
             produced o
-            fmap (\(os, rest) -> (o : os, rest)) <$> (k >>= \s -> go s cs)
+            fmap (first (o :)) <$> (k >>= \s -> go s cs)
         go (DecompressDone rest) cs = pure (Right ([], B.concat (rest : cs)))
-        go (DecompressFail e) _ = pure (Left e)
+        go (DecompressFailed e) _ = pure (Left e)
 
 bsDecompress :: DecompressContext -> [ByteString] -> IO (Either DecompressError ByteString)
 bsDecompress ctx chunks = do
@@ -203,9 +204,7 @@ bsDecompress ctx chunks = do
 
 -- | Compresses chunks into one frame with the "Streaming.Simple" layer.
 simpleCompress :: CompressParams -> [ByteString] -> IO ByteString
-simpleCompress params chunks = do
-    s <- S.compressStream params
-    B.concat <$> simpleFeed s chunks
+simpleCompress params chunks = S.withCompressStream params $ \s -> B.concat <$> simpleFeed s chunks
 
 -- | Runs "Streaming.Simple" compression steps on chunks, then ends the input. Gives all output.
 simpleFeed :: S.CompressStep -> [ByteString] -> IO [ByteString]
@@ -217,14 +216,39 @@ simpleFeed (S.CompressProduce o k) cs = do
 simpleFeed S.CompressDone _ = pure []
 
 -- | Decompresses all frames in chunks with the "Streaming.Simple" layer, with a new stream for each frame.
-simpleDecompress :: DecompressParams -> [ByteString] -> IO (Either DecompressError ByteString)
-simpleDecompress params chunks = do
-    s <- S.decompressStream params
+simpleDecompress :: DecompressContext -> [ByteString] -> IO (Either DecompressError ByteString)
+simpleDecompress ctx chunks = do
+    s <- S.decompressStream ctx
     drainSteps s chunks >>= \case
         Left e -> pure (Left e)
         Right (out, rest)
             | B.null rest -> pure (Right out)
-            | otherwise -> fmap (out <>) <$> simpleDecompress params [rest]
+            | otherwise -> fmap (out <>) <$> simpleDecompress ctx [rest]
+
+-- | Compresses the input into one frame with 'S.withCompressAll'.
+simpleCompressAll :: CompressParams -> ByteString -> IO ByteString
+simpleCompressAll params input = S.withCompressAll params input (fmap B.concat . drainCompressAll)
+
+-- | Runs 'S.compressAll' steps. Gives the output of each step.
+drainCompressAll :: S.CompressAllStep -> IO [ByteString]
+drainCompressAll (S.CompressAllStep Nothing) = pure []
+drainCompressAll (S.CompressAllStep (Just (o, k))) = do
+    produced o
+    (o :) <$> (k >>= drainCompressAll)
+
+-- | Decompresses one frame with 'S.withDecompressAll'. Gives the same result type as 'drainSteps'.
+simpleDecompressAll :: DecompressParams -> ByteString -> IO (Either DecompressError (ByteString, ByteString))
+simpleDecompressAll params input = S.withDecompressAll params input $ \s -> do
+    (outs, end) <- drainDecompressAll s
+    pure ((B.concat outs,) <$> end)
+
+-- | Runs 'S.decompressAll' steps. Gives the output of each step, also before an error, and the input after the frame.
+drainDecompressAll :: S.DecompressAllStep -> IO ([ByteString], Either DecompressError ByteString)
+drainDecompressAll (S.Decompressed o k) = do
+    produced o
+    first (o :) <$> (k >>= drainDecompressAll)
+drainDecompressAll (S.DecompressAllDone rest) = pure ([], Right rest)
+drainDecompressAll (S.DecompressAllFailed e) = pure ([], Left e)
 
 -- | Bytes that zstd cannot compress, from xorshift32.
 noise :: Int -> ByteString
@@ -237,22 +261,18 @@ noise n = fst (B.unfoldrN n next (2463534242 :: Word32))
             in Just (fromIntegral (x3 `shiftR` 24), x3)
 
 -- | True if the linked libzstd has thread support. A libzstd without it rejects workers.
-threadsSupported :: IO Bool
-threadsSupported = try (withCompressContext defaultCompressParams { compressWorkers = 1 } (const (pure ()))) >>= \case
-    Right () -> pure True
-    Left e
-        | ioeGetErrorType e == UnsupportedOperation -> pure False
-        | otherwise -> ioError e
+threadsSupported :: Bool
+threadsSupported = maxCompressWorkers > 0
 
 -- | 2 if the linked libzstd has thread support, else 0.
-testWorkers :: IO Int
-testWorkers = (\t -> if t then 2 else 0) <$> threadsSupported
+testWorkers :: Int
+testWorkers = if threadsSupported then 2 else 0
 
 -- | Runs a test that needs worker threads. Without thread support, checks that workers throw.
 needsThreads :: Assertion -> Assertion
-needsThreads act = threadsSupported >>= \case
-    True -> act
-    False -> expectIOError UnsupportedOperation (newCompressContext defaultCompressParams { compressWorkers = 2 })
+needsThreads act
+    | threadsSupported = act
+    | otherwise = expectIOError UnsupportedOperation (newCompressContext defaultCompressParams { compressWorkers = 2 })
 
 expectIOError :: IOErrorType -> IO a -> Assertion
 expectIOError t act = try act >>= \case
@@ -362,9 +382,8 @@ pointerTests =
     , testCase "frame done gives the position after the frame" $
         withDecompressContext defaultDecompressParams $ \ctx -> do
             let input = helloFrame <> "tail"
-            size <- decompressOutputSize
-            r <- BU.unsafeUseAsCStringLen input $ \(p, n) -> allocaBytes size $ \out ->
-                decompressBuf ctx (castPtr p) n out size
+            r <- BU.unsafeUseAsCStringLen input $ \(p, n) -> allocaBytes decompressOutputSize $ \out ->
+                decompressBuf ctx (castPtr p) n out decompressOutputSize
             r @?= DecompressFrameDone (B.length helloFrame) (B.length helloText)
     , testCase "a context reset drops the frame" $
         withCompressContext defaultCompressParams $ \ctx -> do
@@ -385,30 +404,25 @@ pointerTests =
 
 -- | Gives input to a compression context with 'Continue', so that the frame is open.
 ptrCompressPart :: CompressContext -> ByteString -> IO CompressResult
-ptrCompressPart ctx input = do
-    size <- compressOutputSize
-    BU.unsafeUseAsCStringLen input $ \(p, n) -> allocaBytes size $ \out ->
-        compressBuf ctx Continue (castPtr p) n out size
+ptrCompressPart ctx input =
+    BU.unsafeUseAsCStringLen input $ \(p, n) -> allocaBytes compressOutputSize $ \out ->
+        compressBuf ctx Continue (castPtr p) n out compressOutputSize
 
 byteStringTests :: [TestTree]
 byteStringTests =
     [ testProperty "round trip with chunks" $ \(Payload p) chunking -> monadicIO $ do
-        c <- run $ withCompressContext defaultCompressParams $ \ctx -> bsCompress ctx (chunk chunking p)
-        d <- run $ withDecompressContext defaultDecompressParams $ \ctx -> bsDecompress ctx (chunk chunking c)
-        assert (d == Right p)
+        c <- run $ bsCompress defaultCompressParams (chunk chunking p)
+        d <- run $ withDecompressFrames' $ \s -> drainSteps s (chunk chunking c)
+        assert (d == Right (p, B.empty))
     , testProperty "flush makes all input so far decodable" $ \(Payload a) -> monadicIO $ do
-        r <- run $ withCompressContext defaultCompressParams $ \cctx -> withDecompressContext defaultDecompressParams $ \dctx -> do
-            s0 <- compressStream cctx
-            part <- B.concat <$> feedSteps s0 [(Flush, a)]
-            -- The decompressor gives all of a, and waits for more input.
-            d0 <- decompressFrames dctx
-            let go (DecompressConsume _) [] = pure (Right ([], True))
-                go (DecompressConsume k) (x : xs) = k (Just x) >>= \s -> go s xs
-                go (DecompressProduce o k) xs = k >>= \s -> fmap (\(os, w) -> (o : os, w)) <$> go s xs
-                go (DecompressDone _) _ = pure (Right ([], False))
-                go (DecompressFail e) _ = pure (Left e)
-            out <- go d0 [part]
-            pure (fmap (\(os, waiting) -> (B.concat os, waiting)) out)
+        part <- run $ withCompressStream' $ \s -> B.concat <$> feedSteps s [(Flush, a)]
+        -- The decompressor gives all of a, and waits for more input.
+        let go (DecompressConsume _) [] = pure (Right ([], True))
+            go (DecompressConsume k) (x : xs) = k (Just x) >>= \s -> go s xs
+            go (DecompressProduce o k) xs = k >>= \s -> fmap (first (o :)) <$> go s xs
+            go (DecompressDone _) _ = pure (Right ([], False))
+            go (DecompressFailed e) _ = pure (Left e)
+        r <- run $ withDecompressFrames' $ \s -> fmap (first B.concat) <$> go s [part]
         assert (r == Right (a, True))
     , testCase "decompressFrame stops after one frame" $
         withDecompressContext defaultDecompressParams $ \ctx -> do
@@ -419,33 +433,23 @@ byteStringTests =
             s2 <- decompressFrame ctx
             r2 <- drainSteps s2 [yesFrame <> "tail"]
             r2 @?= Right (yesText, "tail")
-    , testCase "decompressFrame on a skippable frame" $
-        withDecompressContext defaultDecompressParams $ \ctx -> do
-            s <- decompressFrame ctx
-            r <- drainSteps s [skippableFrame <> helloFrame]
-            r @?= Right (B.empty, helloFrame)
-    , testCase "decompressFrame with no input" $
-        withDecompressContext defaultDecompressParams $ \ctx -> do
-            s <- decompressFrame ctx
-            r <- drainSteps s []
-            r @?= Left TruncatedInput
-    , testCase "decompressFrames decodes all frames" $
-        withDecompressContext defaultDecompressParams $ \ctx -> do
-            let input = helloFrame <> skippableFrame <> yesFrame <> abcDefFrames
-            forM_ [[input], chunk (Chunking [1]) input, chunk (Chunking [5, 13]) input] $ \chunks -> do
-                s <- decompressFrames ctx
-                r <- drainSteps s chunks
-                r @?= Right (helloText <> yesText <> "abcdef", B.empty)
-    , testCase "decompressFrames with no input" $
-        withDecompressContext defaultDecompressParams $ \ctx -> do
-            s <- decompressFrames ctx
-            r <- drainSteps s []
-            r @?= Right (B.empty, B.empty)
-    , testCase "decompressFrames with bytes after the last frame" $
-        withDecompressContext defaultDecompressParams $ \ctx -> do
-            s <- decompressFrames ctx
-            r <- drainSteps s [helloFrame, "garbage!"]
-            r @?= Left NotZstandard
+    , testCase "decompressFrame on a skippable frame" $ do
+        r <- withDecompressFrame' (`drainSteps` [skippableFrame <> helloFrame])
+        r @?= Right (B.empty, helloFrame)
+    , testCase "decompressFrame with no input" $ do
+        r <- withDecompressFrame' (`drainSteps` [])
+        r @?= Left TruncatedInput
+    , testCase "decompressFrames decodes all frames" $ do
+        let input = helloFrame <> skippableFrame <> yesFrame <> abcDefFrames
+        forM_ [[input], chunk (Chunking [1]) input, chunk (Chunking [5, 13]) input] $ \chunks -> do
+            r <- withDecompressFrames' (`drainSteps` chunks)
+            r @?= Right (helloText <> yesText <> "abcdef", B.empty)
+    , testCase "decompressFrames with no input" $ do
+        r <- withDecompressFrames' (`drainSteps` [])
+        r @?= Right (B.empty, B.empty)
+    , testCase "decompressFrames with bytes after the last frame" $ do
+        r <- withDecompressFrames' (`drainSteps` [helloFrame, "garbage!"])
+        r @?= Left NotZstandard
     , testCase "empty chunks call zstd" $
         withDecompressContext defaultDecompressParams $ \ctx -> do
             -- Inside a frame, after the header, zstd allows 15 calls in a row with no progress.
@@ -459,77 +463,113 @@ byteStringTests =
             -- The error reset the context.
             d <- decompressWith ctx helloFrame
             d @?= Right helloText
-    , testCase "one small input gives many output steps" $
-        withDecompressContext defaultDecompressParams $ \ctx -> do
-            s0 <- decompressFrames ctx
-            let count (DecompressConsume k) inputs = case inputs of
-                    [] -> k Nothing >>= \s -> count s []
-                    x : xs -> k (Just x) >>= \s -> count s xs
-                count (DecompressProduce _ k) inputs = k >>= \s -> (+ 1) <$> count s inputs
-                count _ _ = pure (0 :: Int)
-            -- 300000 bytes of output, in scratch buffers of 128 KiB.
-            n <- count s0 [yesFrame]
-            n @?= 3
+    , testCase "one small input gives many output steps" $ do
+        let count (DecompressConsume k) inputs = case inputs of
+                [] -> k Nothing >>= \s -> count s []
+                x : xs -> k (Just x) >>= \s -> count s xs
+            count (DecompressProduce _ k) inputs = k >>= \s -> (+ 1) <$> count s inputs
+            count _ _ = pure (0 :: Int)
+        -- 300000 bytes of output, in scratch buffers of 128 KiB.
+        n <- withDecompressFrames' (`count` [yesFrame])
+        n @?= 3
     ]
-
--- | The first step of a "Streaming.Simple" decompression stream, called with the given input.
--- Use it after the stream ends, to check that the context is closed.
-callFirst :: DecompressStep -> ByteString -> IO ()
-callFirst (DecompressConsume k) input = void (k (Just input))
-callFirst _ _ = assertFailure "expected DecompressConsume"
 
 simpleTests :: [TestTree]
 simpleTests =
     [ testProperty "round trip with chunks" $ \(Payload p) chunking -> monadicIO $ do
         c <- run $ simpleCompress defaultCompressParams (chunk chunking p)
-        d <- run $ simpleDecompress defaultDecompressParams (chunk chunking c)
-        assert (d == Right p)
+        d <- run $ S.withDecompressStream' $ \s -> drainSteps s (chunk chunking c)
+        assert (d == Right (p, B.empty))
     , testCase "empty input" $ do
         c <- simpleCompress defaultCompressParams []
         d <- decompress c
         d @?= Right B.empty
-        s <- S.decompressStream defaultDecompressParams
-        e <- drainSteps s []
+        e <- S.withDecompressStream' (`drainSteps` [])
         e @?= Left TruncatedInput
     , testCase "incompressible input gives produce steps" $ do
         let input = noise 1000000
-        s0 <- S.compressStream defaultCompressParams
-        let count (S.CompressConsume k) inputs = case inputs of
+            count (S.CompressConsume k) inputs = case inputs of
                 [] -> k Nothing >>= \s -> count s []
                 x : xs -> k (Just x) >>= \s -> count s xs
             count (S.CompressProduce o k) inputs = k >>= \s -> (\(n, os) -> (n + 1, o : os)) <$> count s inputs
             count S.CompressDone _ = pure (0 :: Int, [])
-        (n, outs) <- count s0 [input]
+        (n, outs) <- S.withCompressStream' (`count` [input])
         assertBool ("produce steps: " <> show n) (n >= 5)
         d <- decompress (B.concat outs)
         d @?= Right input
-    , testCase "decompressStream stops after one frame" $ do
-        s <- S.decompressStream defaultDecompressParams
-        r <- drainSteps s (chunk (Chunking [7]) (helloFrame <> yesFrame <> "tail"))
-        r @?= Right (helloText, yesFrame <> "tail")
-    , testCase "a compression stream closes its context at the end" $ do
-        s0 <- S.compressStream defaultCompressParams
-        c <- B.concat <$> simpleFeed s0 [helloText]
-        d <- decompress c
-        d @?= Right helloText
-        case s0 of
-            S.CompressConsume k -> expectIOError IllegalOperation (k (Just helloText))
-            _ -> assertFailure "expected CompressConsume"
-    , testCase "a decompression stream closes its context at the end" $ do
-        s0 <- S.decompressStream defaultDecompressParams
-        r <- drainSteps s0 [helloFrame]
-        r @?= Right (helloText, B.empty)
-        expectIOError IllegalOperation (callFirst s0 helloFrame)
-    , testCase "a failed stream closes its context" $ do
-        s0 <- S.decompressStream defaultDecompressParams
-        r <- drainSteps s0 ["this is not zstd data"]
-        r @?= Left NotZstandard
-        expectIOError IllegalOperation (callFirst s0 helloFrame)
-    , testCase "a step that throws closes its context" $ do
-        s0 <- S.decompressStream defaultDecompressParams
-        let (front, back) = B.splitAt 10 helloFrame
-        expectIOError InvalidArgument (drainSteps s0 ([front] <> replicate 16 B.empty <> [back]))
-        expectIOError IllegalOperation (callFirst s0 helloFrame)
+    , testCase "decompressStream stops after one frame" $
+        withDecompressContext defaultDecompressParams $ \ctx -> do
+            s1 <- S.decompressStream ctx
+            r1 <- drainSteps s1 (chunk (Chunking [7]) (helloFrame <> yesFrame <> "tail"))
+            r1 @?= Right (helloText, yesFrame <> "tail")
+            s2 <- S.decompressStream ctx
+            r2 <- drainSteps s2 [yesFrame <> "tail"]
+            r2 @?= Right (yesText, "tail")
+    , testCase "a compression context makes the same frame after a stream ends" $
+        withCompressContext defaultCompressParams $ \ctx -> do
+            let frame = S.compressStream ctx >>= \s -> B.concat <$> simpleFeed s [helloText]
+            c1 <- frame
+            c2 <- frame
+            c2 @?= c1
+            d <- decompress c1
+            d @?= Right helloText
+    , testCase "a decompression context works after a failed stream" $
+        withDecompressContext defaultDecompressParams $ \ctx ->
+            forM_ [(["this is not zstd data"], NotZstandard), ([B.take 10 helloFrame], TruncatedInput)] $ \(input, e) -> do
+                s1 <- S.decompressStream ctx
+                r1 <- drainSteps s1 input
+                r1 @?= Left e
+                s2 <- S.decompressStream ctx
+                r2 <- drainSteps s2 [helloFrame]
+                r2 @?= Right (helloText, B.empty)
+    , testCase "a decompression context works after a step throws" $
+        withDecompressContext defaultDecompressParams $ \ctx -> do
+            let (front, back) = B.splitAt 10 helloFrame
+            s1 <- S.decompressStream ctx
+            expectIOError InvalidArgument (drainSteps s1 ([front] <> replicate 16 B.empty <> [back]))
+            s2 <- S.decompressStream ctx
+            r <- drainSteps s2 [helloFrame]
+            r @?= Right (helloText, B.empty)
+    , testProperty "compressAll and decompressAll round trip" $ \(Payload p) -> monadicIO $ do
+        c <- run $ simpleCompressAll defaultCompressParams p
+        d <- run $ simpleDecompressAll defaultDecompressParams c
+        assert (d == Right (p, B.empty))
+    , testCase "compressAll and decompressAll give at most one buffer of output per step" $ do
+        -- A Payload rarely compresses to more than one output buffer.
+        let input = noise 1000000
+        cs <- S.withCompressAll' input drainCompressAll
+        assertBool "compressed output sizes" (all ((<= compressOutputSize) . B.length) cs)
+        (ds, end) <- S.withDecompressAll' (B.concat cs) drainDecompressAll
+        assertBool "decompressed output sizes" (all ((<= decompressOutputSize) . B.length) ds)
+        B.concat ds @?= input
+        end @?= Right B.empty
+    , testCase "decompressAll gives the output before an error" $ do
+        c <- simpleCompressAll defaultCompressParams yesText
+        -- The cut removes part of the checksum, after all of the content.
+        (ds, end) <- S.withDecompressAll' (B.dropEnd 1 c) drainDecompressAll
+        B.concat ds @?= yesText
+        end @?= Left TruncatedInput
+    , testCase "a size from compressAll applies to one frame only" $
+        withCompressContext' $ \ctx -> do
+            c1 <- S.compressAll ctx yesText >>= drainCompressAll
+            c2 <- S.compressAll ctx helloText >>= drainCompressAll
+            c3 <- S.compressStream ctx >>= \s -> simpleFeed s [helloText]
+            sizes <- mapM (decompressedSize . B.concat) [c1, c2, c3]
+            sizes @?= [Right (Just 300000), Right (Just 17), Right Nothing]
+            d <- decompress (B.concat (c1 <> c2 <> c3))
+            d @?= Right (yesText <> helloText <> helloText)
+    , testCase "decompressAll decodes the next frame from the leftover bytes" $
+        withDecompressContext' $ \ctx -> do
+            (ds1, end1) <- S.decompressAll ctx (helloFrame <> yesFrame <> "tail") >>= drainDecompressAll
+            B.concat ds1 @?= helloText
+            end1 @?= Right (yesFrame <> "tail")
+            (ds2, end2) <- S.decompressAll ctx (yesFrame <> "tail") >>= drainDecompressAll
+            B.concat ds2 @?= yesText
+            end2 @?= Right "tail"
+    , testProperty "compressAll writes the content size to the frame header" $ \(Payload p) -> monadicIO $ do
+        c <- run $ simpleCompressAll defaultCompressParams p
+        size <- run $ decompressedSize c
+        assert (size == Right (Just (fromIntegral (B.length p))))
     ]
 
 crossLayerTests :: [TestTree]
@@ -539,17 +579,19 @@ crossLayerTests =
         cs <- run $ withCompressContext defaultCompressParams $ \ctx -> sequence
             [ compressWith ctx p
             , ptrCompress ctx Nothing chunks
-            , bsCompress ctx chunks
             ]
+        cBs <- run $ bsCompress defaultCompressParams chunks
         cSimple <- run $ simpleCompress defaultCompressParams chunks
-        ds <- run $ withDecompressContext defaultDecompressParams $ \ctx -> fmap concat $ mapM
+        cAll <- run $ simpleCompressAll defaultCompressParams p
+        ds <- run $ withDecompressContext defaultDecompressParams $ \ctx -> concat <$> mapM
             (\c -> sequence
                 [ decompressWith ctx c
                 , ptrDecompress ctx Nothing (chunk chunking c)
                 , bsDecompress ctx (chunk chunking c)
-                , simpleDecompress defaultDecompressParams (chunk chunking c)
+                , simpleDecompress ctx (chunk chunking c)
+                , fmap fst <$> simpleDecompressAll defaultDecompressParams c
                 ])
-            (cSimple : cs)
+            (cBs : cSimple : cAll : cs)
         assert (all (== Right p) ds)
     , testCase "layers decode zstd CLI frames" $
         withDecompressContext defaultDecompressParams $ \ctx ->
@@ -558,7 +600,7 @@ crossLayerTests =
                 r1 @?= Right t
                 r2 <- bsDecompress ctx (chunk (Chunking [3]) c)
                 r2 @?= Right t
-                r3 <- simpleDecompress defaultDecompressParams (chunk (Chunking [3]) c)
+                r3 <- simpleDecompress ctx (chunk (Chunking [3]) c)
                 r3 @?= Right t
     , withResource sameBytesParams (const (pure ())) $ \getParams ->
         testProperty "the streaming layers give the same bytes for any chunking" $ \(Payload p) c1 c2 ->
@@ -566,9 +608,45 @@ crossLayerTests =
                 params <- run getParams
                 forM_ params $ \cp -> do
                     a <- run $ withCompressContext cp $ \ctx -> ptrCompress ctx outSize (chunk c1 p)
-                    b <- run $ withCompressContext cp $ \ctx -> bsCompress ctx (chunk c2 p)
+                    b <- run $ bsCompress cp (chunk c2 p)
                     c <- run $ simpleCompress cp (chunk c1 p)
                     assert (a == b && b == c)
+    , withResource sameBytesParams (const (pure ())) $ \getParams ->
+        testProperty "compressAll gives the same bytes as compressStream with a pledged size" $ \(Payload p) chunking -> monadicIO $ do
+            params <- run getParams
+            forM_ params $ \cp -> do
+                -- compressAll pledges the size. Without the same pledge here, the frame headers are different.
+                viaStream <- run $ withCompressContext cp $ \ctx -> do
+                    pledgeFrameSize ctx (fromIntegral (B.length p))
+                    s <- S.compressStream ctx
+                    B.concat <$> simpleFeed s (chunk chunking p)
+                viaAll <- run $ simpleCompressAll cp p
+                assert (viaAll == viaStream)
+    , testProperty "decompressAll gives the same result as decompressStream" $ \(Payload p) (Payload rest) chunking ->
+        forAll (choose (0, 99)) $ \percent -> monadicIO $ do
+            c <- run $ simpleCompress defaultCompressParams (chunk chunking p)
+            let cut = B.take (B.length c * percent `div` 100) c
+            forM_ [c, c <> rest, cut] $ \input -> do
+                viaStream <- run $ S.withDecompressStream' $ \s -> drainSteps s (chunk chunking input)
+                viaAll <- run $ simpleDecompressAll defaultDecompressParams input
+                assert (viaAll == viaStream)
+    , testCase "decompressAll and decompressStream on zstd CLI frames and bad data" $
+        forM_
+            [ (helloFrame, Right (helloText, B.empty))
+            , (helloStdinFrame, Right (helloText, B.empty))
+            , (yesFrame <> "tail", Right (yesText, "tail"))
+            , (skippableFrame <> helloFrame, Right (B.empty, helloFrame))
+            , (B.empty, Left TruncatedInput)
+            , (B.take 10 helloFrame, Left TruncatedInput)
+            , ("this is not zstd data", Left NotZstandard)
+            , (orByte 4 0x08 helloFrame, Left UnsupportedFrame)
+            , (orByte 6 0x06 helloFrame, Left CorruptData)
+            , (flipByte (B.length helloFrame - 1) 0x01 helloFrame, Left ChecksumMismatch)
+            ] $ \(input, expected) -> do
+                viaStream <- S.withDecompressStream' (`drainSteps` [input])
+                viaStream @?= expected
+                viaAll <- simpleDecompressAll defaultDecompressParams input
+                viaAll @?= expected
     ]
 
 -- | The settings for the same-bytes property. The dictionary is trained once for all cases.
@@ -589,13 +667,16 @@ roundTripWith :: CompressParams -> DecompressParams -> ByteString -> Assertion
 roundTripWith cp dp p = do
     c1 <- withCompressContext cp (`compressWith` p)
     c2 <- withCompressContext cp $ \ctx -> ptrCompress ctx Nothing (chunk (Chunking [65536]) p)
-    c3 <- withCompressContext cp $ \ctx -> bsCompress ctx (chunk (Chunking [100000]) p)
+    c3 <- bsCompress cp (chunk (Chunking [100000]) p)
     c4 <- simpleCompress cp (chunk (Chunking [100000]) p)
-    forM_ [c1, c2, c3, c4] $ \c -> do
+    c5 <- simpleCompressAll cp p
+    forM_ [c1, c2, c3, c4, c5] $ \c -> do
         d <- withDecompressContext dp (`decompressWith` c)
         d @?= Right p
-    d <- simpleDecompress dp (chunk (Chunking [100000]) c1)
-    d @?= Right p
+    d1 <- S.withDecompressStream dp $ \s -> drainSteps s (chunk (Chunking [100000]) c1)
+    d1 @?= Right (p, B.empty)
+    d2 <- simpleDecompressAll dp c1
+    d2 @?= Right (p, B.empty)
 
 parameterTests :: [TestTree]
 parameterTests =
@@ -607,7 +688,7 @@ parameterTests =
         -- 11 MB, and a job of 8 MiB (4 times the window of 2^21): more than one job.
         let cp = defaultCompressParams { compressWorkers = 2 }
             input = B.concat (replicate 8 largeInput)
-        a <- withCompressContext cp $ \ctx -> bsCompress ctx (chunk (Chunking [65536]) input)
+        a <- bsCompress cp (chunk (Chunking [65536]) input)
         b <- withCompressContext cp $ \ctx -> ptrCompress ctx (Just 1000) (chunk (Chunking [100, 300000]) input)
         c <- simpleCompress cp (chunk (Chunking [7777]) input)
         assertBool "the outputs are not the same" (a == b && b == c)
@@ -624,11 +705,10 @@ parameterTests =
         B.length on @?= B.length off + 4
         d <- decompress off
         d @?= Right helloText
-    , testCase "all settings together" $ do
-        workers <- testWorkers
+    , testCase "all settings together" $
         roundTripWith
             defaultCompressParams
-                { compressLevel = Level 7, compressWorkers = workers, compressLongDistance = Just True
+                { compressLevel = Level 7, compressWorkers = testWorkers, compressLongDistance = Just True
                 , compressWindowLog = Just 24, compressChecksum = False }
             defaultDecompressParams { decompressWindowLogMax = Just 24 }
             largeInput
@@ -636,8 +716,7 @@ parameterTests =
 
 -- | A frame with a window log of 28. With no content size in the header, zstd keeps the window that the frame asks for.
 windowLog28Frame :: IO ByteString
-windowLog28Frame = withCompressContext defaultCompressParams { compressWindowLog = Just 28 } $ \ctx ->
-    bsCompress ctx ["window log 28"]
+windowLog28Frame = bsCompress defaultCompressParams { compressWindowLog = Just 28 } ["window log 28"]
 
 flipByte :: Int -> Word8 -> ByteString -> ByteString
 flipByte i mask b = B.take i b <> B.singleton (B.index b i `xor` mask) <> B.drop (i + 1) b
@@ -654,7 +733,7 @@ expectDecompressError dp input e = withDecompressContext dp $ \ctx -> do
     r2 @?= Left e
     r3 <- bsDecompress ctx [input]
     r3 @?= Left e
-    r4 <- simpleDecompress dp [input]
+    r4 <- simpleDecompress ctx [input]
     r4 @?= Left e
     -- After the error, the context works.
     ok <- decompressWith ctx helloFrame
@@ -689,8 +768,7 @@ decompressErrorTests =
             forAll (choose (-5, 9)) $ \level -> monadicIO $ do
                 (cdict, ddict) <- run getDictionaries
                 forM_ [(Level level, Nothing), (Dictionary cdict, Just ddict)] $ \(levelFrom, dict) -> do
-                    c <- run $ withCompressContext defaultCompressParams { compressLevel = levelFrom } $ \ctx ->
-                        bsCompress ctx (chunk chunking p)
+                    c <- run $ bsCompress defaultCompressParams { compressLevel = levelFrom } (chunk chunking p)
                     -- 1 to (length - 1) bytes: never empty, and never the full frame.
                     let cut = B.take (1 + k `mod` (B.length c - 1)) c
                         dp = defaultDecompressParams { decompressDictionary = dict }
@@ -698,7 +776,7 @@ decompressErrorTests =
                         [ decompressWith ctx cut
                         , ptrDecompress ctx Nothing (chunk chunking cut)
                         , bsDecompress ctx (chunk chunking cut)
-                        , simpleDecompress dp (chunk chunking cut)
+                        , simpleDecompress ctx (chunk chunking cut)
                         ]
                     assert (all (== Left TruncatedInput) rs)
     , testCase "DecompressError is an exception" $ do
@@ -729,23 +807,24 @@ misuseTests =
             BU.unsafeUseAsCStringLen helloText $ \(p, n) -> do
                 r <- compressBuf ctx EndFrame (castPtr p) n out 1
                 case r of
-                    CompressMore _ _ -> pure ()
-                    CompressReady _ _ -> assertFailure "expected CompressMore"
+                    CompressedSome _ _ -> pure ()
+                    CompressedAll _ _ -> assertFailure "expected CompressedSome"
                 expectIOError IllegalOperation (compressBuf ctx Continue nullIn 0 out 1)
                 expectIOError IllegalOperation (compressBuf ctx Flush nullIn 0 out 1)
                 r2 <- compressBuf ctx EndFrame nullIn 0 out 1
                 case r2 of
-                    CompressMore _ w -> w @?= 1
-                    CompressReady _ w -> w @?= 1
+                    CompressedSome _ w -> w @?= 1
+                    CompressedAll _ w -> w @?= 1
     , testCase "a level out of range" $ do
         expectIOError InvalidArgument (compress 23 helloText)
         expectIOError InvalidArgument (compress (-1000000) helloText)
         expectIOError InvalidArgument (newCompressContext defaultCompressParams { compressLevel = Level (2 ^ (40 :: Int)) })
     , testCase "a worker count out of range" $ do
         expectIOError InvalidArgument (newCompressContext defaultCompressParams { compressWorkers = -1 })
-        threads <- threadsSupported
-        expectIOError (if threads then InvalidArgument else UnsupportedOperation)
-            (newCompressContext defaultCompressParams { compressWorkers = 100000 })
+        expectIOError (if threadsSupported then InvalidArgument else UnsupportedOperation)
+            (newCompressContext defaultCompressParams { compressWorkers = maxCompressWorkers + 1 })
+    , testCase "the largest worker count" $
+        withCompressContext defaultCompressParams { compressWorkers = maxCompressWorkers } (const (pure ()))
     , testCase "a window log out of range" $ do
         expectIOError InvalidArgument (newCompressContext defaultCompressParams { compressWindowLog = Just 5 })
         expectIOError InvalidArgument (newCompressContext defaultCompressParams { compressWindowLog = Just (2 ^ (33 :: Int)) })
@@ -759,9 +838,8 @@ misuseTests =
             d <- decompress c
             d @?= Right helloText
         withDecompressContext defaultDecompressParams $ \ctx -> do
-            size <- decompressOutputSize
-            r <- BU.unsafeUseAsCStringLen (B.take 10 helloFrame) $ \(p, n) -> allocaBytes size $ \out ->
-                decompressBuf ctx (castPtr p) n out size
+            r <- BU.unsafeUseAsCStringLen (B.take 10 helloFrame) $ \(p, n) -> allocaBytes decompressOutputSize $ \out ->
+                decompressBuf ctx (castPtr p) n out decompressOutputSize
             -- 4 bytes of magic, 2 of frame header, 3 of block header, and 1 byte of a raw block.
             case r of
                 DecompressReady 10 _ -> pure ()
@@ -851,9 +929,9 @@ dictionaryTests =
     , testCase "a corrupt zstd-format dictionary" $ do
         let corrupt = Training (hex "37a430ec" <> hex "01020304" <> B.replicate 200 0xff)
         c <- newCompressDictionary 3 corrupt
-        assertBool "compression dictionary" (not (isJust c))
+        assertBool "compression dictionary" (isNothing c)
         d <- newDecompressDictionary corrupt
-        assertBool "decompression dictionary" (not (isJust d))
+        assertBool "decompression dictionary" (isNothing d)
     , testCase "a level out of range for a dictionary" $
         expectIOError InvalidArgument (newCompressDictionary 100 (Training "raw dictionary content"))
     , testCase "too few samples" $ do
@@ -865,11 +943,10 @@ dictionaryTests =
         expectIOError InvalidArgument (trainDictionary 100 jsonSamples)
     , testCase "a context keeps its dictionary alive" $ do
         bytes <- fromJust <$> trainDictionary 4096 jsonSamples
-        workers <- testWorkers
         -- The handle of the compression dictionary is garbage after this action. Only the context refers to the CDict.
         ctx <- do
             Just cdict <- newCompressDictionary 5 bytes
-            newCompressContext defaultCompressParams { compressLevel = Dictionary cdict, compressWorkers = workers }
+            newCompressContext defaultCompressParams { compressLevel = Dictionary cdict, compressWorkers = testWorkers }
         replicateM_ 3 (performMajorGC >> threadDelay 10000)
         Just ddict <- newDecompressDictionary bytes
         forM_ [B.concat (take 100 jsonSamples), largeInput] $ \p -> do
@@ -879,9 +956,8 @@ dictionaryTests =
         closeCompressContext ctx
     , testCase "a dictionary outlives its contexts" $ do
         (cdict, ddict) <- trainedDictionaries
-        workers <- testWorkers
         forM_ [1 .. 20 :: Int] $ \_ -> do
-            ctx <- newCompressContext defaultCompressParams { compressLevel = Dictionary cdict, compressWorkers = workers }
+            ctx <- newCompressContext defaultCompressParams { compressLevel = Dictionary cdict, compressWorkers = testWorkers }
             void (compressWith ctx (B.concat (take 100 jsonSamples)))
         replicateM_ 3 (performMajorGC >> threadDelay 10000)
         c <- compressUsingDictionary cdict (head jsonSamples)

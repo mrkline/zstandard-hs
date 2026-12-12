@@ -5,7 +5,7 @@ description:
     Bindings for Zstandard 1.5.4 or later.
 
     * Continuation-passing style streaming APIs support flushes and multiple frames.
-    * FFI calls are not laundered through @unsafePerformIO@.
+    * Stateful FFI calls are not laundered through @unsafePerformIO@.
     * Slow FFI calls (compression, decompression, dictionary training, etc.) use "safe"
       to avoid blocking RTS threads and GC.
     * Only errors caused by invalid input are returned.

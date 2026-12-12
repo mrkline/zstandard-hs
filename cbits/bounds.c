@@ -7,3 +7,8 @@ size_t hs_zstandard_cParam_getBounds(int param, int *lower, int *upper)
     *upper = b.upperBound;
     return b.error;
 }
+
+int hs_zstandard_maxWorkers(void)
+{
+    return ZSTD_cParam_getBounds(ZSTD_c_nbWorkers).upperBound;
+}

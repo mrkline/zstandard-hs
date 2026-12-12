@@ -70,6 +70,7 @@ module Codec.Compression.Zstandard.FFI
     , cctxReset
     , cctxRefCDict
     , cParamGetBounds
+    , maxWorkers
     , createDCtx
     , freeDCtx
     , dctxSetParameter
@@ -117,9 +118,9 @@ data DDict
 
 -- | @ZSTD_inBuffer@
 data InBuffer = InBuffer
-    { inBufferSrc  :: !(Ptr Word8) -- ^ @src@: start of the input.
-    , inBufferSize :: !CSize       -- ^ @size@: size of the input.
-    , inBufferPos  :: !CSize       -- ^ @pos@: bytes of the input used. Advanced by the caller.
+    { inBufferSrc  :: !(Ptr Word8)
+    , inBufferSize :: !CSize
+    , inBufferPos  :: !CSize
     }
     deriving stock (Eq, Show)
 
@@ -137,9 +138,9 @@ instance Storable InBuffer where
 
 -- | @ZSTD_outBuffer@
 data OutBuffer = OutBuffer
-    { outBufferDst  :: !(Ptr Word8) -- ^ @dst@: start of the output space.
-    , outBufferSize :: !CSize       -- ^ @size@: size of the output space.
-    , outBufferPos  :: !CSize       -- ^ @pos@: bytes that zstd wrote. Advanced by the caller.
+    { outBufferDst  :: !(Ptr Word8)
+    , outBufferSize :: !CSize
+    , outBufferPos  :: !CSize
     }
     deriving stock (Eq, Show)
 
@@ -293,7 +294,6 @@ magicDictionary = #{const ZSTD_MAGIC_DICTIONARY}
 foreign import capi unsafe "zstd.h ZSTD_createCCtx"
     createCCtx :: IO (Ptr CCtx)
 
--- | @safe@ because it joins worker threads
 foreign import capi safe "zstd.h ZSTD_freeCCtx"
     freeCCtx :: Ptr CCtx -> IO CSize
 
@@ -313,6 +313,10 @@ foreign import capi unsafe "zstd.h ZSTD_CCtx_refCDict"
 -- (since the Haskell FFI doesn't know struct return ABI).
 foreign import capi unsafe "hs_zstandard.h hs_zstandard_cParam_getBounds"
     cParamGetBounds :: CParameter -> Ptr CInt -> Ptr CInt -> IO CSize
+
+-- | The upper bound of 'ZSTD_c_nbWorkers', or 0 if libzstd was built without thread support.
+foreign import capi unsafe "hs_zstandard.h hs_zstandard_maxWorkers"
+    maxWorkers :: CInt
 
 foreign import capi unsafe "zstd.h ZSTD_createDCtx"
     createDCtx :: IO (Ptr DCtx)
@@ -335,21 +339,23 @@ foreign import capi safe "zstd.h ZSTD_compressStream2"
 foreign import capi safe "zstd.h ZSTD_decompressStream"
     decompressStream :: Ptr DCtx -> Ptr OutBuffer -> Ptr InBuffer -> IO CSize
 
+-- The following 4 just return constants, so they're safely pure.
+
 -- | The recommended size of each input to 'compressStream2'.
 foreign import capi unsafe "zstd.h ZSTD_CStreamInSize"
-    cStreamInSize :: IO CSize
+    cStreamInSize :: CSize
 
 -- | The recommended size of the output space for 'compressStream2'.
 foreign import capi unsafe "zstd.h ZSTD_CStreamOutSize"
-    cStreamOutSize :: IO CSize
+    cStreamOutSize :: CSize
 
 -- | The recommended size of each input to 'decompressStream'.
 foreign import capi unsafe "zstd.h ZSTD_DStreamInSize"
-    dStreamInSize :: IO CSize
+    dStreamInSize :: CSize
 
 -- | The recommended size of the output space for 'decompressStream'.
 foreign import capi unsafe "zstd.h ZSTD_DStreamOutSize"
-    dStreamOutSize :: IO CSize
+    dStreamOutSize :: CSize
 
 -- | Copies the dictionary bytes.
 -- Returns 'Foreign.Ptr.nullPtr' if allocation fails or if the dictionary is corrupt.
@@ -371,23 +377,26 @@ foreign import capi unsafe "zstd.h ZSTD_freeDDict"
 foreign import capi safe "zdict.h ZDICT_trainFromBuffer"
     trainFromBuffer :: Ptr Word8 -> CSize -> Ptr Word8 -> Ptr CSize -> CUInt -> IO CSize
 
+-- Pure: only arithmetic on its argument.
 foreign import capi unsafe "zstd.h ZSTD_compressBound"
-    compressBound :: CSize -> IO CSize
+    compressBound :: CSize -> CSize
 
 foreign import capi unsafe "zstd.h ZSTD_getFrameContentSize"
     getFrameContentSize :: Ptr Word8 -> CSize -> IO CULLong
 
 -- | Returns the size of the first frame (or skippable frame) of the input, or an error code.
--- @safe@ because it reads each block header of the frame, and a frame can have very many blocks.
 foreign import capi safe "zstd.h ZSTD_findFrameCompressedSize"
     findFrameCompressedSize :: Ptr Word8 -> CSize -> IO CSize
 
+-- The following 3 only calculate from their argument, so they're safely pure.
+-- ZSTD_getErrorName returns a pointer to a static string.
+
 foreign import capi unsafe "zstd.h ZSTD_isError"
-    isError :: CSize -> IO CUInt
+    isError :: CSize -> CUInt
 
 foreign import capi unsafe "zstd.h ZSTD_getErrorName"
-    getErrorName :: CSize -> IO (ConstPtr CChar)
+    getErrorName :: CSize -> ConstPtr CChar
 
 -- | ZDICT functions give the same error codes.
 foreign import capi unsafe "hs_zstandard.h ZSTD_getErrorCode"
-    getErrorCode :: CSize -> IO ErrorCode
+    getErrorCode :: CSize -> ErrorCode

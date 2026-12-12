@@ -3,30 +3,37 @@
 -- > decompressHandle :: Handle -> Handle -> IO ()
 -- > decompressHandle inH outH =
 -- >     withDecompressContext defaultDecompressParams $ \ctx -> do
--- >         size <- decompressInputSize
 -- >         let go (DecompressConsume k) = do
--- >                 chunk <- B.hGetSome inH size
+-- >                 chunk <- B.hGetSome inH decompressInputSize
 -- >                 k (if B.null chunk then Nothing else Just chunk) >>= go
 -- >             go (DecompressProduce out k) = B.hPut outH out >> k >>= go
 -- >             go (DecompressDone _) = pure ()
--- >             go (DecompressFail e) = throwIO e
+-- >             go (DecompressFailed e) = throwIO e
 -- >         decompressFrames ctx >>= go
 --
--- A stream makes exclusive use of its context until it ends.
--- To drop a stream before its end, call 'Codec.Compression.Zstandard.Streaming.resetCompressContext'
--- or 'Codec.Compression.Zstandard.Streaming.resetDecompressContext'.
+-- Contexts can be reused after a frame is completely read (with 'decompressFrame')
+-- or written (with 'compressStream') to save on setup and teardown.
+--
+-- For one-shot use, prefer the @with*@ brackets.
 module Codec.Compression.Zstandard.Streaming.ByteString
     ( -- * Compression
       CompressStep (..)
-    , compressStream
     , Directive (..)
+    , compressStream
+    , withCompressStream
+    , withCompressStream'
       -- * Decompression
     , DecompressStep (..)
     , decompressFrame
+    , withDecompressFrame
+    , withDecompressFrame'
     , decompressFrames
+    , withDecompressFrames
+    , withDecompressFrames'
     , DecompressError (..)
     ) where
 
+import Control.Monad ((>=>))
 import Data.ByteString (ByteString)
 import Data.ByteString qualified as B
 import Data.ByteString.Internal qualified as BI
@@ -35,7 +42,8 @@ import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Word (Word8)
 import Foreign.Ptr (Ptr, castPtr)
 
-import Codec.Compression.Zstandard.Internal.Context
+import Codec.Compression.Zstandard.Internal.Context hiding (DecompressFailed)
+import Codec.Compression.Zstandard.Internal.Context qualified as C
 import Codec.Compression.Zstandard.Internal.Error
 
 -- | A step of a compression stream.
@@ -58,7 +66,7 @@ data DecompressStep
       -- ^ Consume output from the previous call (never empty) and get the next step.
     | DecompressDone ByteString
       -- ^ The stream ended, returning the leftover bytes.
-    | DecompressFail DecompressError
+    | DecompressFailed DecompressError
       -- ^ The input is invalid and the frame has been dropped.
 
 -- | The scratch buffer of a stream. It is in an 'IORef', not in the closure of a step,
@@ -106,48 +114,67 @@ produce con scratch n next
     | n == 0 = next
     | otherwise = (`con` next) <$> emit scratch n
 
--- | Starts a compression stream on a context. The first step is 'CompressConsume'.
--- The stream allocates a scratch buffer of 'compressOutputSize' bytes.
+-- | Starts a compression stream.
+--
+-- The stream uses a scratch buffer of 'compressOutputSize' bytes.
 compressStream :: CompressContext -> IO CompressStep
 compressStream ctx = do
-    scratch <- newScratch =<< compressOutputSize
+    scratch <- newScratch compressOutputSize
     let call dir input = do
             r <- BU.unsafeUseAsCStringLen input $ \(ip, il) ->
                 withScratch scratch $ \op cap -> compressBuf ctx dir (castPtr ip) il op cap
             case r of
-                CompressReady _ n -> produce CompressProduce scratch n (pure (CompressConsume call))
-                CompressMore used n -> produce CompressProduce scratch n (call dir (B.drop used input))
+                CompressedAll _ n -> produce CompressProduce scratch n (pure (CompressConsume call))
+                CompressedSome used n -> produce CompressProduce scratch n (call dir (B.drop used input))
     pure (CompressConsume call)
+
+withCompressStream :: CompressParams -> (CompressStep -> IO a) -> IO a
+withCompressStream p f = withCompressContext p (compressStream >=> f)
+
+-- | 'withCompressStream' with 'defaultCompressParams'.
+withCompressStream' :: (CompressStep -> IO a) -> IO a
+withCompressStream' = withCompressStream defaultCompressParams
 
 -- | Starts a decompression stream that ends after one frame
 -- with 'DecompressDone' and the remaining input.
 decompressFrame :: DecompressContext -> IO DecompressStep
 decompressFrame = decompressStream False
 
+withDecompressFrame :: DecompressParams -> (DecompressStep -> IO a) -> IO a
+withDecompressFrame p f = withDecompressContext p (decompressFrame >=> f)
+
+-- | 'withDecompressFrame' with 'defaultDecompressParams'.
+withDecompressFrame' :: (DecompressStep -> IO a) -> IO a
+withDecompressFrame' = withDecompressFrame defaultDecompressParams
+
 -- | Starts a decompression stream that continues past the first frame,
 -- skipping skippable frames.
 decompressFrames :: DecompressContext -> IO DecompressStep
 decompressFrames = decompressStream True
 
+withDecompressFrames :: DecompressParams -> (DecompressStep -> IO a) -> IO a
+withDecompressFrames p f = withDecompressContext p (decompressFrames >=> f)
+
+-- | 'withDecompressFrames' with 'defaultDecompressParams'.
+withDecompressFrames' :: (DecompressStep -> IO a) -> IO a
+withDecompressFrames' = withDecompressFrames defaultDecompressParams
+
 decompressStream :: Bool -> DecompressContext -> IO DecompressStep
 decompressStream allFrames ctx = do
-    scratch <- newScratch =<< decompressOutputSize
+    scratch <- newScratch decompressOutputSize
     let
-        -- inFrame: the stream used input of a frame that did not end.
-        -- It is strict. Otherwise each step adds a thunk that refers to the thunk of the step before it, until the frame ends.
         consume !inFrame = DecompressConsume $ \case
             Nothing
                 | allFrames && not inFrame -> pure (DecompressDone B.empty)
                 | otherwise -> do
-                    -- zstd holds the start of the frame. Drop it, as zstd does after its own errors.
                     resetDecompressContext ctx
-                    pure (DecompressFail TruncatedInput)
+                    pure (DecompressFailed TruncatedInput)
             Just input -> call inFrame input
         call !inFrame input = do
             r <- BU.unsafeUseAsCStringLen input $ \(ip, il) ->
                 withScratch scratch $ \op cap -> decompressBuf ctx (castPtr ip) il op cap
             case r of
-                DecompressFailed e -> pure (DecompressFail e)
+                C.DecompressFailed e -> pure (DecompressFailed e)
                 DecompressFrameDone used n -> do
                     let rest = B.drop used input
                     produce DecompressProduce scratch n $ if

@@ -3,6 +3,7 @@ module Codec.Compression.Zstandard.Internal.Context
       CompressParams (..)
     , CompressLevelFrom (..)
     , defaultCompressParams
+    , maxCompressWorkers
     , DecompressParams (..)
     , defaultDecompressParams
       -- * Compression
@@ -38,11 +39,11 @@ module Codec.Compression.Zstandard.Internal.Context
     , viewThreshold
     ) where
 
-import Control.Concurrent.MVar (MVar, modifyMVar, modifyMVar_, newMVar, withMVar)
 import Control.Exception (bracket, mask_, onException, throwIO)
-import Control.Monad (forM_, unless, void, when)
+import Control.Monad (forM_, unless, void, when, (<=<))
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Word (Word64, Word8)
-import Foreign.C.Types (CInt, CSize)
+import Foreign.C.Types (CInt)
 import Foreign.Concurrent qualified as FC
 import Foreign.ForeignPtr (ForeignPtr, finalizeForeignPtr, withForeignPtr)
 import Foreign.Marshal.Alloc (alloca)
@@ -57,13 +58,15 @@ import Codec.Compression.Zstandard.Internal.Error
 -- | Compression settings.
 --
 -- Modify 'defaultCompressParams':
+--
 -- > defaultCompressParams { compressLevel = Level 19, compressWorkers = 4 }
 data CompressParams = CompressParams
     { compressLevel :: !CompressLevelFrom
       -- ^ A compression level, or a dictionary (which sets the level).
     , compressWorkers :: !Int
       -- ^ When greater than zero, 'compressBuf' fans jobs out to this many worker threads.
-      -- Throws an t'IOError' if libzstd was built without thread support.
+      -- Throws an t'IOError' if this is more than 'maxCompressWorkers',
+      -- which is 0 if libzstd was built without thread support.
     , compressLongDistance :: !(Maybe Bool)
       -- ^ Enables or disables long-distance matching. 'Nothing' lets zstd decide.
     , compressWindowLog :: !(Maybe Int)
@@ -76,12 +79,14 @@ data CompressParams = CompressParams
 
 data CompressLevelFrom
     = Level !Int
-      -- ^ Compression level. 0 is the default level (3), 1-19 are standard,
+      -- ^ 0 is the default level (3), 1-19 are standard,
       -- and 20-22 take significantly more memory.
+      -- (Those highest levels require @--ultra@ in the CLI.)
       -- Negative levels correspond to the CLI's @--fast@ ones.
     | Dictionary !CompressDictionary
+      -- ^ Dictionaries set the compression level.
 
--- | Defaults to checksums enabled, as the zstd CLI does.
+-- | Default level, single-threaded, checksums enabled
 defaultCompressParams :: CompressParams
 defaultCompressParams = CompressParams
     { compressLevel = Level 0
@@ -90,6 +95,13 @@ defaultCompressParams = CompressParams
     , compressWindowLog = Nothing
     , compressChecksum = True
     }
+
+-- | The largest 'compressWorkers' that the linked libzstd accepts,
+-- or 0 if it was built without thread support.
+--
+-- This is a fixed limit in zstd. It does not depend on the number of CPU cores.
+maxCompressWorkers :: Int
+maxCompressWorkers = fromIntegral maxWorkers
 
 -- | Settings for a decompression context. Start from 'defaultDecompressParams'.
 data DecompressParams = DecompressParams
@@ -100,6 +112,7 @@ data DecompressParams = DecompressParams
     , decompressDictionary :: !(Maybe DecompressDictionary)
     }
 
+-- | @DecompressParams Nothing Nothing@
 defaultDecompressParams :: DecompressParams
 defaultDecompressParams = DecompressParams
     { decompressWindowLogMax = Nothing
@@ -139,7 +152,14 @@ data CState = CState
     , cFrameOpen :: !Bool
     }
 
-newtype CompressContext = CompressContext (MVar (Maybe CState))
+-- | zstd compression state.
+--
+-- Like a file 'System.IO.Handle', a context has a current position and backing buffers,
+-- so it is a mistake to call its functions from multiple threads
+-- without any enforced ordering or synchronization.
+--
+-- Use for a single stream at a time from a single thread.
+newtype CompressContext = CompressContext (IORef (Maybe CState))
 
 data DState = DState
     { dctx :: !(ForeignPtr DCtx)
@@ -147,19 +167,23 @@ data DState = DState
     , dFrameOpen :: !Bool
     }
 
-newtype DecompressContext = DecompressContext (MVar (Maybe DState))
+-- zstd decompression state.
+--
+-- Like a file 'System.IO.Handle', a context has a current position and backing buffers,
+-- so it is a mistake to call its functions from multiple threads
+-- without any enforced ordering or synchronization.
+--
+-- Use for a single stream at a time from a single thread.
+newtype DecompressContext = DecompressContext (IORef (Maybe DState))
 
-modifyOpen :: String -> MVar (Maybe s) -> (s -> IO (s, Either IOError a)) -> IO a
-modifyOpen loc var f = do
-    r <- modifyMVar var $ \case
-        Nothing -> throwIllegal loc "the context is closed"
-        Just s -> do
-            (s', r) <- f s
-            pure (Just s', r)
+modifyOpen :: String -> IORef (Maybe s) -> (s -> IO (s, Either IOError a)) -> IO a
+modifyOpen loc ref f = withOpen loc ref $ \s -> do
+    (s', r) <- f s
+    writeIORef ref (Just s')
     either throwIO pure r
 
-withOpen :: String -> MVar (Maybe s) -> (s -> IO a) -> IO a
-withOpen loc var f = withMVar var $ \case
+withOpen :: String -> IORef (Maybe s) -> (s -> IO a) -> IO a
+withOpen loc ref f = readIORef ref >>= \case
     Nothing -> throwIllegal loc "the context is closed"
     Just s -> f s
 
@@ -197,7 +221,7 @@ newCompressContext params = do
             forM_ dict $ \d ->
                 withCompressDictionary d $ \dp -> void (checkZstd loc =<< cctxRefCDict p dp)
     setup `onException` finalizeForeignPtr fp
-    CompressContext <$> newMVar (Just CState { cctx = fp, cPending = Nothing, cFrameOpen = False })
+    CompressContext <$> newIORef (Just CState { cctx = fp, cPending = Nothing, cFrameOpen = False })
 
 -- | 'newCompressContext' with 'defaultCompressParams'.
 newCompressContext' :: IO CompressContext
@@ -227,17 +251,17 @@ withCompressContext' = withCompressContext defaultCompressParams
 -- | Closes a compression context, joins any worker threads, and frees its memory.
 -- Subsequent calls using the context throw an t'IOError'.
 closeCompressContext :: CompressContext -> IO ()
-closeCompressContext (CompressContext var) = modifyMVar_ var $ \s -> do
+closeCompressContext (CompressContext ref) = do
+    s <- readIORef ref
+    writeIORef ref Nothing
     forM_ s (finalizeForeignPtr . cctx)
-    pure Nothing
 
 -- | Drops all in-flight data and restores the context to the start of a new frame.
 -- Mostly useful for reusing the context with the same settings after an error.
 resetCompressContext :: CompressContext -> IO ()
-resetCompressContext (CompressContext var) = modifyOpen "resetCompressContext" var $ \s -> do
+resetCompressContext (CompressContext ref) = modifyOpen "resetCompressContext" ref $ \s -> do
     r <- withForeignPtr (cctx s) $ \p -> cctxReset p ZSTD_reset_session_only
-    e <- isZstdError r
-    if e
+    if isZstdError r
         then (\err -> (s, Left err)) <$> zstdIOError "resetCompressContext" r
         else pure (s { cPending = Nothing, cFrameOpen = False }, Right ())
 
@@ -247,7 +271,7 @@ resetCompressContext (CompressContext var) = modifyOpen "resetCompressContext" v
 --
 -- Call only before the first input of a frame.
 pledgeFrameSize :: CompressContext -> Word64 -> IO ()
-pledgeFrameSize (CompressContext var) size = withOpen loc var $ \s ->
+pledgeFrameSize (CompressContext ref) size = withOpen loc ref $ \s ->
     withForeignPtr (cctx s) $ \p -> void (checkZstd loc =<< cctxSetPledgedSrcSize p (fromIntegral size))
     where
         loc = "pledgeFrameSize"
@@ -255,9 +279,9 @@ pledgeFrameSize (CompressContext var) size = withOpen loc var $ \s ->
 -- | The result of a 'compressBuf' call.
 -- Each variant returns the number of input bytes used and output bytes written.
 data CompressResult
-    = CompressReady !Int !Int
+    = CompressedAll !Int !Int
       -- ^ zstd consumed all input, completed any 'Flush' or 'EndFrame', and is ready for more.
-    | CompressMore !Int !Int
+    | CompressedSome !Int !Int
       -- ^ Call again with the rest of the input and the same directive.
     deriving stock (Eq, Show)
 
@@ -280,19 +304,18 @@ compressBuf
     -> Ptr Word8 -- ^ Output
     -> Int -- ^ Output length
     -> IO CompressResult
-compressBuf (CompressContext var) dir inP inN outP outN = do
+compressBuf (CompressContext ref) dir inP inN outP outN = do
     let loc = "compressBuf"
     checkLength loc "the input" inN
     checkLength loc "the output" outN
-    modifyOpen loc var $ \s -> do
+    modifyOpen loc ref $ \s -> do
         forM_ (cPending s) $ \pending -> unless (pending == dir) $
             throwIllegal loc ("the last " <> show pending <> " is not complete. Call again with " <> show pending <> ".")
         withForeignPtr (cctx s) $ \p -> alloca $ \inBuf -> alloca $ \outBuf -> do
             poke inBuf (InBuffer inP (fromIntegral inN) 0)
             poke outBuf (OutBuffer outP (fromIntegral outN) 0)
             r <- compressStream2 p outBuf inBuf (endDirective dir)
-            e <- isZstdError r
-            if e
+            if isZstdError r
                 then do
                     -- Resets are very cheap,
                     -- even if we don't catch the thrown error and it's closed right after.
@@ -302,16 +325,16 @@ compressBuf (CompressContext var) dir inP inN outP outN = do
                 else do
                     used <- fromIntegral . inBufferPos <$> peek inBuf
                     written <- fromIntegral . outBufferPos <$> peek outBuf
-                    pure $ if
-                        | used < inN || (dir /= Continue && r > 0) ->
+                    pure $ if used < inN || (dir /= Continue && r > 0)
+                        then
                             ( s { cPending = if dir == Continue then Nothing else Just dir, cFrameOpen = True }
-                            , Right (CompressMore used written) )
-                        | otherwise ->
+                            , Right (CompressedSome used written) )
+                        else
                             ( s { cPending = Nothing, cFrameOpen = dir /= EndFrame }
-                            , Right (CompressReady used written) )
+                            , Right (CompressedAll used written) )
 
 requireCompressIdle :: String -> CompressContext -> IO ()
-requireCompressIdle loc (CompressContext var) = withOpen loc var $ \s ->
+requireCompressIdle loc (CompressContext ref) = withOpen loc ref $ \s ->
     when (cFrameOpen s) $ throwIllegal loc "the context has an open frame. Reset it first."
 
 newDecompressContext :: DecompressParams -> IO DecompressContext
@@ -323,11 +346,11 @@ newDecompressContext params = do
         when (p == nullPtr) $ throwResource loc "cannot allocate a decompression context"
         FC.newForeignPtr p (void (freeDCtx p))
     let setup = withForeignPtr fp $ \p -> do
-            forM_ window $ \w -> checkZstd loc =<< dctxSetParameter p ZSTD_d_windowLogMax w
+            forM_ window $ checkZstd loc <=< dctxSetParameter p ZSTD_d_windowLogMax
             forM_ (decompressDictionary params) $ \d ->
-                withDecompressDictionary d $ \dp -> checkZstd loc =<< dctxRefDDict p dp
+                withDecompressDictionary d $ checkZstd loc <=< dctxRefDDict p
     setup `onException` finalizeForeignPtr fp
-    DecompressContext <$> newMVar (Just DState { dctx = fp, dDictionary = decompressDictionary params, dFrameOpen = False })
+    DecompressContext <$> newIORef (Just DState { dctx = fp, dDictionary = decompressDictionary params, dFrameOpen = False })
 
 -- | 'newDecompressContext' with 'defaultDecompressParams'.
 newDecompressContext' :: IO DecompressContext
@@ -343,17 +366,17 @@ withDecompressContext' = withDecompressContext defaultDecompressParams
 -- | Closes a decompression context and frees its memory.
 -- Subsequent calls using the context throw an t'IOError'.
 closeDecompressContext :: DecompressContext -> IO ()
-closeDecompressContext (DecompressContext var) = modifyMVar_ var $ \s -> do
+closeDecompressContext (DecompressContext ref) = do
+    s <- readIORef ref
+    writeIORef ref Nothing
     forM_ s (finalizeForeignPtr . dctx)
-    pure Nothing
 
 -- | Drops all in-flight data and restores the context to the start of a new frame.
 -- Mostly useful for reusing the context with the same settings after an error.
 resetDecompressContext :: DecompressContext -> IO ()
-resetDecompressContext (DecompressContext var) = modifyOpen "resetDecompressContext" var $ \s -> do
+resetDecompressContext (DecompressContext ref) = modifyOpen "resetDecompressContext" ref $ \s -> do
     r <- withForeignPtr (dctx s) $ \p -> dctxReset p ZSTD_reset_session_only
-    e <- isZstdError r
-    if e
+    if isZstdError r
         then (\err -> (s, Left err)) <$> zstdIOError "resetDecompressContext" r
         else pure (s { dFrameOpen = False }, Right ())
 
@@ -384,22 +407,20 @@ decompressBuf
     -> Ptr Word8 -- ^ Output
     -> Int -- ^ Output length
     -> IO DecompressResult
-decompressBuf (DecompressContext var) inP inN outP outN = do
+decompressBuf (DecompressContext ref) inP inN outP outN = do
     let loc = "decompressBuf"
     checkLength loc "the input" inN
     checkLength loc "the output" outN
-    modifyOpen loc var $ \s ->
+    modifyOpen loc ref $ \s ->
         withForeignPtr (dctx s) $ \p -> withDictionary (dDictionary s) $ alloca $ \inBuf -> alloca $ \outBuf -> do
             poke inBuf (InBuffer inP (fromIntegral inN) 0)
             poke outBuf (OutBuffer outP (fromIntegral outN) 0)
             r <- decompressStream p outBuf inBuf
-            e <- isZstdError r
-            if e
+            if isZstdError r
                 then do
                     _ <- dctxReset p ZSTD_reset_session_only
-                    code <- getErrorCode r
                     let s' = s { dFrameOpen = False }
-                    case decompressErrorOf code of
+                    case decompressErrorOf (getErrorCode r) of
                         Just de -> pure (s', Right (DecompressFailed de))
                         Nothing -> (\err -> (s', Left err)) <$> zstdIOError loc r
                 else do
@@ -417,27 +438,24 @@ decompressBuf (DecompressContext var) inP inN outP outN = do
         withDictionary (Just d) act = withDecompressDictionary d (const act)
 
 requireDecompressIdle :: String -> DecompressContext -> IO ()
-requireDecompressIdle loc (DecompressContext var) = withOpen loc var $ \s ->
+requireDecompressIdle loc (DecompressContext ref) = withOpen loc ref $ \s ->
     when (dFrameOpen s) $ throwIllegal loc "the context has an open frame. Reset it first."
 
-sizeOf' :: IO CSize -> IO Int
-sizeOf' = fmap fromIntegral
-
 -- | zstd's recommended size for each input to 'compressBuf' (@ZSTD_CStreamInSize@), 128 KiB.
-compressInputSize :: IO Int
-compressInputSize = sizeOf' cStreamInSize
+compressInputSize :: Int
+compressInputSize = fromIntegral cStreamInSize
 
 -- | zstd's recommended size for the output space of 'compressBuf' (@ZSTD_CStreamOutSize@).
-compressOutputSize :: IO Int
-compressOutputSize = sizeOf' cStreamOutSize
+compressOutputSize :: Int
+compressOutputSize = fromIntegral cStreamOutSize
 
 -- | zstd's recommended size for each input to 'decompressBuf' (@ZSTD_DStreamInSize@).
-decompressInputSize :: IO Int
-decompressInputSize = sizeOf' dStreamInSize
+decompressInputSize :: Int
+decompressInputSize = fromIntegral dStreamInSize
 
 -- | zstd's recommended size for the output space of 'decompressBuf' (@ZSTD_DStreamOutSize@), 128 KiB.
-decompressOutputSize :: IO Int
-decompressOutputSize = sizeOf' dStreamOutSize
+decompressOutputSize :: Int
+decompressOutputSize = fromIntegral dStreamOutSize
 
 -- | If fewer than this many bytes of the provided 'Data.ByteString.ByteString' are unused after a call,
 -- we return the 'Data.ByteString.ByteString' (trimmed to size), and allocate a new one.
